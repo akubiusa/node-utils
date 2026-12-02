@@ -66,6 +66,7 @@ describe('SentryTransport', () => {
     const createLogger = (): winston.Logger =>
       winston.createLogger({
         format: winston.format.errors({ stack: true }),
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- false positive on winston Transport instances (winston typings)
         transports: [transport],
       })
 
@@ -244,6 +245,7 @@ describe('SentryTransport', () => {
         })()
         const logger = winston.createLogger({
           format: winston.format.errors({ stack: true }),
+          // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- false positive on winston Transport instances (winston typings)
           transports: [spy],
         })
         logger.error('m', new Error('e'), meta({ extra: { a: 1 } }))
