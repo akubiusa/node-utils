@@ -210,10 +210,12 @@ export class Logger {
     })
 
     const transports: winston.transport[] = [
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- false positive on winston Transport instances (winston typings)
       new winston.transports.Console({
         level: logLevel,
         format: consoleFormat,
       }),
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-class-instance-assignment -- false positive on winston Transport instances (winston typings)
       transportRotateFile,
       ...(process.env.SENTRY_DSN
         ? [
