@@ -62,8 +62,7 @@ async function ignoreErrorsAsync(cleanup: () => Promise<void>): Promise<void> {
 
 function serializeJson(value: unknown, options: AtomicWriteJsonOptions) {
   const text = JSON.stringify(value, undefined, options.indent) as
-    | string
-    | undefined
+    string | undefined
   if (text === undefined) {
     throw new TypeError(`Cannot serialize a ${typeof value} value as JSON`)
   }
