@@ -188,6 +188,32 @@ main()
 `sendMessage()` accepts `SuppressEmbeds` and `SuppressNotifications`.
 When editing, only `SuppressEmbeds` can be set or unset (Discord API restriction), but `editMessage()` also accepts `SuppressNotifications` so that you can pass all of the message's existing flags, as Discord requires (e.g. `SuppressEmbeds | SuppressNotifications` to add `SuppressEmbeds` to a message sent with `SuppressNotifications`). Other flags throw an error.
 
+### Atomic file write
+
+`writeFileAtomic()` replaces a file's content so that readers see either the previous content or the complete new content, never a partial write. It writes a uniquely named temporary file in the same directory and renames it over the target. On failure the temporary file is removed, the original error is thrown and the target is left unchanged. `writeFileAtomicSync()` is the synchronous variant. `writeJsonAtomic()` and `writeJsonAtomicSync()` serialize a value with `JSON.stringify` first and fail with a `TypeError` (thrown by the sync variant, a rejection for the async variant) for a value with no JSON representation (for example `undefined`) without touching the filesystem.
+
+| Option            | Applies to | Default                                             | Description                                                                                     |
+| ----------------- | ---------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `mode`            | all        | the existing file's mode, else the umask default    | Permission bits of the written file, applied regardless of umask.                               |
+| `fsync`           | all        | `false`                                             | Flush the temporary file to disk before the rename.                                             |
+| `mkdir`           | all        | `false`                                             | Create the parent directory (recursively) first.                                                |
+| `indent`          | JSON       | compact output                                      | Passed to `JSON.stringify` as `space`.                                                          |
+| `trailingNewline` | JSON       | `false`                                             | Append a newline after the JSON text.                                                           |
+
+```typescript
+import { writeFileAtomic, writeJsonAtomicSync } from '@book000/node-utils'
+
+await writeFileAtomic('/data/notes.txt', 'hello', { fsync: true })
+
+writeJsonAtomicSync('/data/state.json', { count: 1 }, {
+  indent: 2,
+  trailingNewline: true,
+  mkdir: true,
+})
+```
+
+Notes: if the target is a symlink, the link itself is replaced rather than its target. The replacement is a new file, so only the permission bits are carried over from the existing file; its owner, group, ACLs and extended attributes are not. Concurrent writes to one path never corrupt the file (the last rename wins), but they are not serialized. A process crash mid-write can leave a `.<name>.<pid>.<uuid>.tmp` file next to the target.
+
 ## 📑 License
 
 This project is licensed under the [MIT License](LICENSE).
