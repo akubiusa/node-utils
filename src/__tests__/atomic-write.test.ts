@@ -27,8 +27,12 @@ interface Variant {
   failRename: (error: Error) => void
   /** Make the data write step fail. */
   failWrite: (error: Error) => void
-  /** Make the temporary file removal fail. */
-  failRemove: (error: Error) => void
+  /** Make the temporary file removal fail; returns the spy on the removal. */
+  failRemove: (error: Error) => jest.SpyInstance
+  /** Make the lookup of the existing target fail. */
+  failStat: (error: Error) => void
+  /** Make the second fsync (the parent directory) fail. */
+  failDirectoryFsync: (error: Error) => Promise<void>
   /** Spy on the fsync step. */
   spyFsync: () => Promise<jest.SpyInstance>
 }
@@ -65,10 +69,22 @@ const variants: Variant[] = [
         throw error
       })
     },
-    failRemove: (error) => {
+    failRemove: (error) =>
       jest.spyOn(fs, 'rmSync').mockImplementation(() => {
         throw error
+      }),
+    failStat: (error) => {
+      jest.spyOn(fs, 'statSync').mockImplementation(() => {
+        throw error
       })
+    },
+    failDirectoryFsync: (error) => {
+      let calls = 0
+      jest.spyOn(fs, 'fsyncSync').mockImplementation(() => {
+        calls += 1
+        if (calls === 2) throw error
+      })
+      return Promise.resolve()
     },
     spyFsync: () => Promise.resolve(jest.spyOn(fs, 'fsyncSync')),
   },
@@ -87,8 +103,19 @@ const variants: Variant[] = [
         return handle
       })
     },
-    failRemove: (error) => {
-      jest.spyOn(fs.promises, 'rm').mockRejectedValue(error)
+    failRemove: (error) =>
+      jest.spyOn(fs.promises, 'rm').mockRejectedValue(error),
+    failStat: (error) => {
+      jest.spyOn(fs.promises, 'stat').mockRejectedValue(error)
+    },
+    failDirectoryFsync: async (error) => {
+      let calls = 0
+      jest
+        .spyOn(await fileHandlePrototype(), 'sync' as never)
+        .mockImplementation((() => {
+          calls += 1
+          return calls === 2 ? Promise.reject(error) : Promise.resolve()
+        }) as never)
     },
     spyFsync: async () =>
       jest.spyOn(await fileHandlePrototype(), 'sync' as never) as never,
@@ -141,13 +168,27 @@ describe('atomic write', () => {
       expect(fs.readFileSync(nested, 'utf8')).toBe('x')
     })
 
-    it('surfaces a stat error other than ENOENT', async () => {
-      const blocker = path.join(directory, 'blocker')
-      fs.writeFileSync(blocker, 'x')
+    it('surfaces a failure to look up the existing target', async () => {
+      const file = path.join(directory, 'data.txt')
+      fs.writeFileSync(file, 'old')
+      const error = Object.assign(new Error('denied'), { code: 'EACCES' })
+      variant.failStat(error)
 
-      await expect(
-        variant.write(path.join(blocker, 'child.txt'), 'y')
-      ).rejects.toMatchObject({ code: 'ENOTDIR' })
+      await expect(variant.write(file, 'new')).rejects.toBe(error)
+
+      jest.restoreAllMocks()
+      expect(fs.readFileSync(file, 'utf8')).toBe('old')
+      expect(fs.readdirSync(directory)).toEqual(['data.txt'])
+    })
+
+    it('does not keep setuid, setgid or sticky bits of the existing file', async () => {
+      const file = path.join(directory, 'data.txt')
+      fs.writeFileSync(file, 'old')
+      fs.chmodSync(file, 0o4755)
+
+      await variant.write(file, 'new')
+
+      expect(fs.statSync(file).mode & 0o7777).toBe(0o755)
     })
 
     it('keeps the existing mode by default and lets an explicit mode override it', async () => {
@@ -178,7 +219,7 @@ describe('atomic write', () => {
       expect(fs.statSync(file).mode & 0o7777).toBe(0o644)
     })
 
-    it('fsyncs once only when requested', async () => {
+    it('fsyncs the file and its parent directory only when requested', async () => {
       const file = path.join(directory, 'data.txt')
       const spy = await variant.spyFsync()
 
@@ -186,7 +227,43 @@ describe('atomic write', () => {
       expect(spy).not.toHaveBeenCalled()
 
       await variant.write(file, 'y', { fsync: true })
-      expect(spy).toHaveBeenCalledTimes(1)
+      expect(spy).toHaveBeenCalledTimes(2)
+    })
+
+    it.each(['EISDIR', 'EPERM', 'EINVAL', 'ENOTSUP'])(
+      'ignores a directory fsync that fails with %s',
+      async (code) => {
+        const file = path.join(directory, 'data.txt')
+        await variant.failDirectoryFsync(
+          Object.assign(new Error('unsupported'), { code })
+        )
+
+        await variant.write(file, 'x', { fsync: true })
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('x')
+      }
+    )
+
+    it('treats a path below a regular file as absent and fails to create it', async () => {
+      const blocker = path.join(directory, 'blocker')
+      fs.writeFileSync(blocker, 'x')
+
+      await expect(
+        variant.write(path.join(blocker, 'child.txt'), 'y')
+      ).rejects.toMatchObject({ code: 'ENOTDIR' })
+    })
+
+    it('surfaces another directory fsync failure although the new content is in place', async () => {
+      const file = path.join(directory, 'data.txt')
+      const error = Object.assign(new Error('io'), { code: 'EIO' })
+      await variant.failDirectoryFsync(error)
+
+      await expect(variant.write(file, 'x', { fsync: true })).rejects.toBe(
+        error
+      )
+
+      jest.restoreAllMocks()
+      expect(fs.readFileSync(file, 'utf8')).toBe('x')
     })
 
     it('rethrows a rename failure, keeps the target and removes the temporary file', async () => {
@@ -219,12 +296,32 @@ describe('atomic write', () => {
       const file = path.join(directory, 'data.txt')
       const error = new Error('rename failed')
       variant.failRename(error)
-      variant.failRemove(new Error('remove failed'))
+      const removal = variant.failRemove(new Error('remove failed'))
 
       await expect(variant.write(file, 'new')).rejects.toBe(error)
+
+      expect(removal).toHaveBeenCalledTimes(1)
     })
 
     describe('JSON', () => {
+      it('forwards mode and mkdir to the file writer', async () => {
+        const file = path.join(directory, 'nested', 'data.json')
+
+        await variant.writeJson(file, { a: 1 }, { mkdir: true, mode: 0o600 })
+
+        expect(fs.readFileSync(file, 'utf8')).toBe('{"a":1}')
+        expect(fs.statSync(file).mode & 0o7777).toBe(0o600)
+      })
+
+      it('forwards fsync to the file writer', async () => {
+        const file = path.join(directory, 'data.json')
+        const spy = await variant.spyFsync()
+
+        await variant.writeJson(file, { a: 1 }, { fsync: true })
+
+        expect(spy).toHaveBeenCalledTimes(2)
+      })
+
       it('writes compact JSON by default', async () => {
         const file = path.join(directory, 'data.json')
         const value = { a: 1, b: ['x'] }

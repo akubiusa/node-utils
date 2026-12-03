@@ -9,7 +9,12 @@ export interface AtomicWriteOptions {
    * Default: the existing target's mode, or the umask default for a new file.
    */
   mode?: number
-  /** Flush the temporary file to disk before the rename. Default: false. */
+  /**
+   * Flush the temporary file to disk before the rename, and the parent
+   * directory afterwards so the rename itself survives a crash. Default: false.
+   * Platforms that cannot fsync a directory skip that step. If it fails
+   * otherwise, the error is thrown although the new content is already in place.
+   */
   fsync?: boolean
   /** Create the parent directory (recursively) first. Default: false. */
   mkdir?: boolean
@@ -31,14 +36,16 @@ function temporaryPathFor(target: string): string {
 }
 
 function modeOf(stats: fs.Stats | undefined): number | undefined {
-  return stats === undefined ? undefined : stats.mode & 0o7777
+  return stats === undefined ? undefined : stats.mode & 0o777
 }
 
+/** Same absence rule as `fs.statSync(..., { throwIfNoEntry: false })`. */
 async function statIfExists(target: string): Promise<fs.Stats | undefined> {
   try {
     return await fs.promises.stat(target)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
     throw error
   }
 }
@@ -60,6 +67,49 @@ async function ignoreErrorsAsync(cleanup: () => Promise<void>): Promise<void> {
   }
 }
 
+/** Whether the error means this platform cannot fsync a directory. */
+function isDirectoryFsyncUnsupported(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code
+  return (
+    code === 'EISDIR' ||
+    code === 'EPERM' ||
+    code === 'EINVAL' ||
+    code === 'ENOTSUP'
+  )
+}
+
+function fsyncDirectorySync(directory: string): void {
+  let descriptor: number | undefined
+  try {
+    descriptor = fs.openSync(directory, 'r')
+    fs.fsyncSync(descriptor)
+  } catch (error) {
+    if (!isDirectoryFsyncUnsupported(error)) throw error
+  } finally {
+    if (descriptor !== undefined) {
+      const opened = descriptor
+      ignoreErrors(() => {
+        fs.closeSync(opened)
+      })
+    }
+  }
+}
+
+async function fsyncDirectory(directory: string): Promise<void> {
+  let handle: fs.promises.FileHandle | undefined
+  try {
+    handle = await fs.promises.open(directory, 'r')
+    await handle.sync()
+  } catch (error) {
+    if (!isDirectoryFsyncUnsupported(error)) throw error
+  } finally {
+    if (handle !== undefined) {
+      const opened = handle
+      await ignoreErrorsAsync(() => opened.close())
+    }
+  }
+}
+
 function serializeJson(value: unknown, options: AtomicWriteJsonOptions) {
   const text = JSON.stringify(value, undefined, options.indent) as
     string | undefined
@@ -77,8 +127,9 @@ function serializeJson(value: unknown, options: AtomicWriteJsonOptions) {
  * directory and renamed over the target. On failure the temporary file is
  * removed and the original error is thrown, leaving the target unchanged.
  * If `filePath` is a symlink, the link itself is replaced, not its target.
- * The result is a new file: only the permission bits of an existing file are
- * kept, not its owner, group, ACLs or extended attributes.
+ * The result is a new file: of an existing file, only the rwx permission bits
+ * are kept (not setuid, setgid or sticky); its owner, group, ACLs and extended
+ * attributes are not.
  */
 export function writeFileAtomicSync(
   filePath: string,
@@ -118,6 +169,9 @@ export function writeFileAtomicSync(
     })
     throw error
   }
+  if (options.fsync) {
+    fsyncDirectorySync(path.dirname(target))
+  }
 }
 
 /**
@@ -156,6 +210,9 @@ export async function writeFileAtomic(
     }
     await ignoreErrorsAsync(() => fs.promises.rm(temporary, { force: true }))
     throw error
+  }
+  if (options.fsync) {
+    await fsyncDirectory(path.dirname(target))
   }
 }
 
