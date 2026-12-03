@@ -16,7 +16,10 @@ export interface AtomicWriteOptions {
    * otherwise, the error is thrown although the new content is already in place.
    */
   fsync?: boolean
-  /** Create the parent directory (recursively) first. Default: false. */
+  /**
+   * Create the parent directory (recursively) first; for a symlink, the parent
+   * of the file it points at. Default: false.
+   */
   mkdir?: boolean
 }
 
@@ -39,15 +42,73 @@ function modeOf(stats: fs.Stats | undefined): number | undefined {
   return stats === undefined ? undefined : stats.mode & 0o777
 }
 
-/** Same absence rule as `fs.statSync(..., { throwIfNoEntry: false })`. */
+function isAbsent(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
 async function statIfExists(target: string): Promise<fs.Stats | undefined> {
   try {
     return await fs.promises.stat(target)
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined
+    if (isAbsent(error)) return undefined
     throw error
   }
+}
+
+/** The kernel allows 40 symlink traversals in one lookup. */
+const MAX_SYMLINK_DEPTH = 40
+
+function tooManyLinks(target: string): Error {
+  return Object.assign(
+    new Error(`Too many levels of symbolic links: ${target}`),
+    { code: 'ELOOP' }
+  )
+}
+
+/**
+ * Follows symlinks on the final path component, dangling ones included, so the
+ * file the link points at is replaced instead of the link. The link's
+ * directory is made real first: the OS resolves a relative link target against
+ * that real directory, which differs from a lexical join when the directory is
+ * itself a symlink.
+ */
+function resolveSymlinkSync(target: string): string {
+  let current = target
+  for (let depth = 0; depth <= MAX_SYMLINK_DEPTH; depth++) {
+    let directory: string
+    try {
+      directory = fs.realpathSync(path.dirname(current))
+    } catch (error) {
+      if (isAbsent(error)) return current
+      throw error
+    }
+    current = path.join(directory, path.basename(current))
+    if (!fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return current
+    }
+    current = path.resolve(directory, fs.readlinkSync(current))
+  }
+  throw tooManyLinks(target)
+}
+
+async function resolveSymlink(target: string): Promise<string> {
+  let current = target
+  for (let depth = 0; depth <= MAX_SYMLINK_DEPTH; depth++) {
+    let directory: string
+    let stats: fs.Stats
+    try {
+      directory = await fs.promises.realpath(path.dirname(current))
+      current = path.join(directory, path.basename(current))
+      stats = await fs.promises.lstat(current)
+    } catch (error) {
+      if (isAbsent(error)) return current
+      throw error
+    }
+    if (!stats.isSymbolicLink()) return current
+    current = path.resolve(directory, await fs.promises.readlink(current))
+  }
+  throw tooManyLinks(target)
 }
 
 /** Cleanup runs while another error is propagating and must not replace it. */
@@ -126,7 +187,8 @@ function serializeJson(value: unknown, options: AtomicWriteJsonOptions) {
  * The data is written to a uniquely named temporary file in the same
  * directory and renamed over the target. On failure the temporary file is
  * removed and the original error is thrown, leaving the target unchanged.
- * If `filePath` is a symlink, the link itself is replaced, not its target.
+ * If `filePath` is a symlink (or a chain of them, dangling ones included),
+ * the file it points at is replaced and the link is left intact.
  * The result is a new file: of an existing file, only the rwx permission bits
  * are kept (not setuid, setgid or sticky); its owner, group, ACLs and extended
  * attributes are not.
@@ -136,7 +198,7 @@ export function writeFileAtomicSync(
   data: string | Uint8Array,
   options: AtomicWriteOptions = {}
 ): void {
-  const target = path.resolve(filePath)
+  const target = resolveSymlinkSync(path.resolve(filePath))
   if (options.mkdir) {
     fs.mkdirSync(path.dirname(target), { recursive: true })
   }
@@ -183,7 +245,7 @@ export async function writeFileAtomic(
   data: string | Uint8Array,
   options: AtomicWriteOptions = {}
 ): Promise<void> {
-  const target = path.resolve(filePath)
+  const target = await resolveSymlink(path.resolve(filePath))
   if (options.mkdir) {
     await fs.promises.mkdir(path.dirname(target), { recursive: true })
   }

@@ -190,13 +190,17 @@ When editing, only `SuppressEmbeds` can be set or unset (Discord API restriction
 
 ### Atomic file write
 
-`writeFileAtomic()` replaces a file's content so that readers see either the previous content or the complete new content, never a partial write. It writes a uniquely named temporary file in the same directory and renames it over the target. On failure the temporary file is removed, the original error is thrown and the target is left unchanged. `writeFileAtomicSync()` is the synchronous variant. `writeJsonAtomic()` and `writeJsonAtomicSync()` serialize a value with `JSON.stringify` first and fail with a `TypeError` (thrown by the sync variant, a rejection for the async variant) for a value with no JSON representation (for example `undefined`) without touching the filesystem.
+`writeFileAtomic()` replaces a file's content so that readers see either the previous content or the complete new content, never a partial write. It writes a uniquely named temporary file in the same directory and renames it over the target. If writing or renaming fails, the temporary file is removed, the original error is thrown and the target stays unchanged.
+
+- `writeFileAtomicSync()` is the synchronous variant.
+- `writeJsonAtomic()` and `writeJsonAtomicSync()` serialize a value with `JSON.stringify` and write the result the same way.
+- A value with no JSON representation (for example `undefined`) is rejected with a `TypeError` before the filesystem is touched. The sync variant throws it and the async variant rejects.
 
 | Option            | Applies to | Default                                             | Description                                                                                     |
 | ----------------- | ---------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `mode`            | all        | the existing file's mode, else the umask default    | Permission bits of the written file, applied regardless of umask.                               |
 | `fsync`           | all        | `false`                                             | Flush the temporary file before the rename and the parent directory after it (skipped where unsupported). |
-| `mkdir`           | all        | `false`                                             | Create the parent directory (recursively) first.                                                |
+| `mkdir`           | all        | `false`                                             | Create the parent directory (recursively) first. For a symlink, that is the parent of the file it points at. |
 | `indent`          | JSON       | compact output                                      | Passed to `JSON.stringify` as `space`.                                                          |
 | `trailingNewline` | JSON       | `false`                                             | Append a newline after the JSON text.                                                           |
 
@@ -212,7 +216,12 @@ writeJsonAtomicSync('/data/state.json', { count: 1 }, {
 })
 ```
 
-Notes: if the target is a symlink, the link itself is replaced rather than its target. The replacement is a new file, so only the rwx permission bits are carried over from the existing file (not setuid, setgid or sticky); its owner, group, ACLs and extended attributes are not. Concurrent writes to one path never corrupt the file (the last rename wins), but they are not serialized. A process crash mid-write can leave a `.<name>.<pid>.<uuid>.tmp` file next to the target.
+Notes:
+
+- If the target is a symlink (or a chain of them, including a dangling one), the file it points at is replaced and the link stays intact.
+- The replacement is a new file. Only the rwx permission bits are carried over from the existing file, not setuid, setgid or sticky. Its owner, group, ACLs and extended attributes are not carried over.
+- Concurrent writes to one path never corrupt the file, because the last rename wins. They are not serialized.
+- A process crash mid-write can leave a `.<name>.<pid>.<uuid>.tmp` file next to the target.
 
 ## 📑 License
 

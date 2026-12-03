@@ -31,6 +31,8 @@ interface Variant {
   failRemove: (error: Error) => jest.SpyInstance
   /** Make the lookup of the existing target fail. */
   failStat: (error: Error) => void
+  /** Make the inspection of the path (symlink resolution) fail. */
+  failLstat: (error: Error) => void
   /** Make the second fsync (the parent directory) fail. */
   failDirectoryFsync: (error: Error) => Promise<void>
   /** Spy on the fsync step. */
@@ -78,6 +80,11 @@ const variants: Variant[] = [
         throw error
       })
     },
+    failLstat: (error) => {
+      jest.spyOn(fs, 'realpathSync').mockImplementation(() => {
+        throw error
+      })
+    },
     failDirectoryFsync: (error) => {
       let calls = 0
       jest.spyOn(fs, 'fsyncSync').mockImplementation(() => {
@@ -107,6 +114,9 @@ const variants: Variant[] = [
       jest.spyOn(fs.promises, 'rm').mockRejectedValue(error),
     failStat: (error) => {
       jest.spyOn(fs.promises, 'stat').mockRejectedValue(error)
+    },
+    failLstat: (error) => {
+      jest.spyOn(fs.promises, 'lstat').mockRejectedValue(error)
     },
     failDirectoryFsync: async (error) => {
       let calls = 0
@@ -181,6 +191,19 @@ describe('atomic write', () => {
       expect(fs.readdirSync(directory)).toEqual(['data.txt'])
     })
 
+    it('surfaces a failure to inspect the path for symlinks', async () => {
+      const file = path.join(directory, 'data.txt')
+      fs.writeFileSync(file, 'old')
+      const error = Object.assign(new Error('denied'), { code: 'EACCES' })
+      variant.failLstat(error)
+
+      await expect(variant.write(file, 'new')).rejects.toBe(error)
+
+      jest.restoreAllMocks()
+      expect(fs.readFileSync(file, 'utf8')).toBe('old')
+      expect(fs.readdirSync(directory)).toEqual(['data.txt'])
+    })
+
     it('does not keep setuid, setgid or sticky bits of the existing file', async () => {
       const file = path.join(directory, 'data.txt')
       fs.writeFileSync(file, 'old')
@@ -243,6 +266,114 @@ describe('atomic write', () => {
         expect(fs.readFileSync(file, 'utf8')).toBe('x')
       }
     )
+
+    describe('symlinks', () => {
+      let real: string
+
+      beforeEach(() => {
+        fs.mkdirSync(path.join(directory, 'real'))
+        real = path.join(directory, 'real', 'data.txt')
+        fs.writeFileSync(real, 'old')
+      })
+
+      it('replaces the file a relative link points at and keeps the link', async () => {
+        const link = path.join(directory, 'link.txt')
+        fs.symlinkSync(path.join('real', 'data.txt'), link)
+
+        await variant.write(link, 'new')
+
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+        expect(fs.readFileSync(real, 'utf8')).toBe('new')
+        expect(fs.readdirSync(path.join(directory, 'real'))).toEqual([
+          'data.txt',
+        ])
+        expect(fs.readdirSync(directory)).toHaveLength(2)
+        expect(fs.readdirSync(directory)).toEqual(
+          expect.arrayContaining(['link.txt', 'real'])
+        )
+      })
+
+      it('follows an absolute link', async () => {
+        const link = path.join(directory, 'link.txt')
+        fs.symlinkSync(real, link)
+
+        await variant.write(link, 'new')
+
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+        expect(fs.readFileSync(real, 'utf8')).toBe('new')
+      })
+
+      it('follows a chain of links', async () => {
+        const first = path.join(directory, 'first.txt')
+        const second = path.join(directory, 'second.txt')
+        fs.symlinkSync(real, first)
+        fs.symlinkSync(first, second)
+
+        await variant.write(second, 'new')
+
+        expect(fs.lstatSync(first).isSymbolicLink()).toBe(true)
+        expect(fs.lstatSync(second).isSymbolicLink()).toBe(true)
+        expect(fs.readFileSync(real, 'utf8')).toBe('new')
+      })
+
+      it('creates the file a dangling link points at', async () => {
+        const destination = path.join(directory, 'real', 'created.txt')
+        const link = path.join(directory, 'link.txt')
+        fs.symlinkSync(destination, link)
+
+        await variant.write(link, 'new')
+
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+        expect(fs.readFileSync(destination, 'utf8')).toBe('new')
+      })
+
+      it('resolves a relative link against the real directory of the link', async () => {
+        const store = path.join(directory, 'store')
+        const sub = path.join(store, 'sub')
+        fs.mkdirSync(sub, { recursive: true })
+        fs.writeFileSync(path.join(store, 'x.txt'), 'old')
+        const shortcut = path.join(directory, 'shortcut')
+        fs.symlinkSync(sub, shortcut)
+        fs.symlinkSync(path.join('..', 'x.txt'), path.join(sub, 'link.txt'))
+
+        await variant.write(path.join(shortcut, 'link.txt'), 'new')
+
+        expect(fs.readFileSync(path.join(store, 'x.txt'), 'utf8')).toBe('new')
+        expect(fs.readdirSync(directory)).not.toContain('x.txt')
+      })
+
+      it('creates the missing directory of a dangling link target with mkdir', async () => {
+        const destination = path.join(directory, 'made', 'later', 'data.txt')
+        const link = path.join(directory, 'link.txt')
+        fs.symlinkSync(destination, link)
+
+        await variant.write(link, 'new', { mkdir: true })
+
+        expect(fs.lstatSync(link).isSymbolicLink()).toBe(true)
+        expect(fs.readFileSync(destination, 'utf8')).toBe('new')
+      })
+
+      it('inherits the mode of the file the link points at', async () => {
+        const link = path.join(directory, 'link.txt')
+        fs.symlinkSync(real, link)
+        fs.chmodSync(real, 0o640)
+
+        await variant.write(link, 'new')
+
+        expect(fs.statSync(real).mode & 0o777).toBe(0o640)
+      })
+
+      it('rejects a link loop with ELOOP', async () => {
+        const first = path.join(directory, 'first.txt')
+        const second = path.join(directory, 'second.txt')
+        fs.symlinkSync(second, first)
+        fs.symlinkSync(first, second)
+
+        await expect(variant.write(first, 'new')).rejects.toMatchObject({
+          code: 'ELOOP',
+        })
+      })
+    })
 
     it('treats a path below a regular file as absent and fails to create it', async () => {
       const blocker = path.join(directory, 'blocker')
